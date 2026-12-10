@@ -84,14 +84,22 @@ You can also add your custom key bindings by modifying `/path/to/GEP/geprc.py`.
 
 ## The trade-offs
 
-Since GDB doesn't have a good Python API to fully control and emulate its prompt, this plug-in has some side
+GEP edits the command lines from inside GDB's readline and leaves the rest to GDB, so GDB works as usual, TUI mode
+included.
+
+This needs a GDB that exports readline's symbols, as most builds do. Otherwise, GEP reads and runs the commands
+itself, and since GDB doesn't have a good Python API to fully control and emulate its prompt, this has some side
 effects.
 
-However, the side effects are avoidable, here are the guides to avoid them:
+In TUI mode, GEP also needs GDB to export ncurses' `ungetmouse`, to hand the mouse clicks and wheel to GDB. Otherwise,
+GEP warns at startup, and the mouse doesn't work in the TUI, while everything else does.
+
+<details>
+  <summary>When GEP can't hook into GDB's readline, these are the limitations of its fallback</summary>
 
 ### `TUI mode`
 
-Somehow, GEP breaks the TUI mode in GDB, so it's advisable not to use GDB's built-in TUI when working with GEP (refer to issue #13).
+The fallback breaks the TUI mode in GDB, so it's advisable not to use GDB's built-in TUI then (refer to issue #13).
 
 Instead of using gdb TUI, I personally recommend trying [pwndbg/pwndbg](https://github.com/pwndbg/pwndbg), [hugsy/gef](https://github.com/hugsy/gef) and [cyrus-and/gdb-dashboard](https://github.com/cyrus-and/gdb-dashboard) to enhance your debugging experience.
 
@@ -126,6 +134,8 @@ If you have some user-defined function that has `dont-repeat` property, add your
 > The set of those user-defined commands are in `geprc.py` and the variable name for it is `DONT_REPEAT`.
 >
 > If you found some builtin commands which should or shouldn't be added by default, let me know on the issue page, thanks!
+
+</details>
 
 ## Uninstall
 

@@ -117,7 +117,7 @@ class GDBSession:
         history_path = Path(self.tmpdir.name) / GDB_HISTORY_NAME
         if histories:
             with history_path.open("w") as f:
-                f.write("\n".join(histories))
+                f.write("".join(f"{history}\n" for history in histories))
         gdbinit_path = Path(self.tmpdir.name) / GDBINIT_NAME
 
         cmd = self.tmux_cmd(
@@ -183,6 +183,14 @@ class GDBSession:
                 pid = ""
             if pid:
                 os.kill(int(pid), signal.SIGTERM)
+                # Wait for GDB to exit, after it saves its history
+                deadline = time.time() + SESSION_STARTUP_TIMEOUT
+                while time.time() < deadline:
+                    try:
+                        os.kill(int(pid), 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.05)
         finally:
             subprocess.run(
                 self.tmux_cmd(["kill-server"]),

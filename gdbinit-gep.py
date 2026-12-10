@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import atexit
+import ctypes
 import os
 import re
 import shlex
@@ -48,21 +50,33 @@ except Exception:
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit import print_formatted_text
+from prompt_toolkit.application import Application
+from prompt_toolkit.application import get_app_or_none
 from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
+from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.completion import Completer
 from prompt_toolkit.completion import Completion
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import ANSI
 from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.formatted_text import fragment_list_width
+from prompt_toolkit.formatted_text import to_formatted_text
 from prompt_toolkit.history import History
 from prompt_toolkit.key_binding import KeyPressEvent
+from prompt_toolkit.keys import Keys
+from prompt_toolkit.output import Output
 from prompt_toolkit.output import create_output
 from prompt_toolkit.shortcuts import CompleteStyle
+from prompt_toolkit.utils import get_cwidth
 
 # global variables
 HAS_FZF = which("fzf") is not None
+# The fzf process running now, if any
+FZF_PROCESS: Popen | None = None
 MULTI_LINE_COMMANDS = {"commands", "if", "while", "py", "python", "define", "document"}
 # This sucks, but there's not a GDB API for checking dont-repeat now.
 # I just collect some common used commands which should not be repeated.
@@ -173,16 +187,25 @@ def handle_sigterm(signum: int, frame: T.Any) -> None:
     gdb.execute("quit", to_string=True)
 
 
-signal.signal(signal.SIGTERM, handle_sigterm)
-
-
 # function for logging
+def print_colored(s: str, color: str, ansi_color: int) -> None:
+    app = get_app_or_none()
+    if app is None or (BRIDGE is not None and BRIDGE.tui_active()):
+        # Through GDB, so that in TUI mode it goes to the command window, after the
+        # prompt being edited if any
+        gdb.write(f"{'' if app is None else chr(10)}\033[38;5;{ansi_color}m{s}\033[0m\n")
+        gdb.flush()
+    else:
+        # Above the prompt being edited
+        print_formatted_text(FormattedText([(color, s)]), file=sys.__stdout__)
+
+
 def print_info(s: str) -> None:
-    print_formatted_text(FormattedText([("#00FFFF", s)]), file=sys.__stdout__)
+    print_colored(s, "#00FFFF", 51)
 
 
 def print_warning(s: str) -> None:
-    print_formatted_text(FormattedText([("#FFCC00", s)]), file=sys.__stdout__)
+    print_colored(s, "#FFCC00", 220)
 
 
 def common_prefix(m: list[str]) -> str:
@@ -278,6 +301,7 @@ def create_fzf_process(
         use_select_1: If True, use --select-1 to auto-select when only one match.
         extra_opts: Additional fzf options to append to the command.
     """
+    global FZF_PROCESS
     if not HAS_FZF:
         raise ValueError("fzf is not installed")
     if query.startswith("!"):
@@ -300,7 +324,8 @@ def create_fzf_process(
         )
         cmd += preview_opts
         cmd += ("--preview", preview)
-    return Popen(cmd, stdin=PIPE, stdout=PIPE, text=True, encoding="utf-8")
+    FZF_PROCESS = Popen(cmd, stdin=PIPE, stdout=PIPE, text=True, encoding="utf-8")
+    return FZF_PROCESS
 
 
 def create_preview_fifos() -> tuple[str, str]:
@@ -317,6 +342,20 @@ def create_preview_fifos() -> tuple[str, str]:
     os.mkfifo(fifo_output_path)
     atexit.register(shutil.rmtree, fifo_dir)
     return fifo_input_path, fifo_output_path
+
+
+def run_in_terminal_synced(event: KeyPressEvent, func: T.Callable[[], None]) -> None:
+    """
+    Run `func` with `run_in_terminal`. In TUI mode, what it draws goes behind the
+    back of curses, so then hand the line back to GDB to repaint the screen.
+    """
+
+    async def run() -> None:
+        await run_in_terminal(func)
+        if BRIDGE is not None and BRIDGE.tui_active() and not event.app.is_done:
+            event.app.exit(result=LineAction.of(event.app.current_buffer, refresh=True))
+
+    event.app.create_background_task(run())
 
 
 def fzf_reverse_search(event: KeyPressEvent) -> None:
@@ -342,7 +381,7 @@ def fzf_reverse_search(event: KeyPressEvent) -> None:
         event.app.output.cursor_up(T.cast(str, gdb.parameter("prompt")).count("\n") + 1)
         event.app.renderer.erase()
 
-    run_in_terminal(_fzf_reverse_search)
+    run_in_terminal_synced(event, _fzf_reverse_search)
 
 
 def fzf_tab_autocomplete(event: KeyPressEvent) -> None:
@@ -420,7 +459,7 @@ def fzf_tab_autocomplete(event: KeyPressEvent) -> None:
         event.app.output.cursor_up(T.cast(str, gdb.parameter("prompt")).count("\n") + 1)
         event.app.renderer.erase()
 
-    run_in_terminal(_fzf_tab_autocomplete)
+    run_in_terminal_synced(event, _fzf_tab_autocomplete)
 
 
 class FzfTabCompletePreviewThread(threading.Thread):
@@ -680,7 +719,7 @@ def fzf_toggle_breakpoint(event: KeyPressEvent) -> None:
         event.app.output.cursor_up(T.cast(str, gdb.parameter("prompt")).count("\n") + 1)
         event.app.renderer.erase()
 
-    run_in_terminal(_fzf_toggle_breakpoint)
+    run_in_terminal_synced(event, _fzf_toggle_breakpoint)
 
 
 def fzf_delete_breakpoint(event: KeyPressEvent) -> None:
@@ -728,7 +767,7 @@ def fzf_delete_breakpoint(event: KeyPressEvent) -> None:
         event.app.output.cursor_up(T.cast(str, gdb.parameter("prompt")).count("\n") + 1)
         event.app.renderer.erase()
 
-    run_in_terminal(_fzf_delete_breakpoint)
+    run_in_terminal_synced(event, _fzf_delete_breakpoint)
 
 
 class UserParameter(gdb.Parameter):
@@ -1098,13 +1137,13 @@ except gdb.error as e: print(e)
         )
 
 
-def gep_prompt(current_prompt: str) -> None:
-    print_info("GEP is running now!")
-    UserParameter.gep_loaded = True
-    gdb_history = GDBCommandsHistory()
-    ShowCommands(gdb_history)
-    session: PromptSession = PromptSession(
-        history=gdb_history,
+def create_prompt_session(
+    history: History, enable_cpr: bool = True, **kwargs: T.Any
+) -> PromptSession:
+    output = create_output(stdout=sys.__stdout__)
+    output.enable_cpr = enable_cpr  # ty: ignore[unresolved-attribute]
+    return PromptSession(
+        history=history,
         enable_history_search=True,
         auto_suggest=AutoSuggestFromHistory(),
         completer=GDBCompleter() if not HAS_FZF else None,
@@ -1113,8 +1152,17 @@ def gep_prompt(current_prompt: str) -> None:
         else CompleteStyle.MULTI_COLUMN,
         complete_while_typing=False,
         key_bindings=BINDINGS,
-        output=create_output(stdout=sys.__stdout__),
+        output=output,
+        **kwargs,
     )
+
+
+def gep_prompt(current_prompt: str) -> None:
+    print_info("GEP is running now!")
+    UserParameter.gep_loaded = True
+    gdb_history = GDBCommandsHistory()
+    ShowCommands(gdb_history)
+    session = create_prompt_session(gdb_history)
     while True:
         current_prompt = emulate_prompt_hook(current_prompt)
         try:
@@ -1171,6 +1219,522 @@ def hijack_gdb() -> None:
     sys.modules["gdb"] = gdb = GdbModuleWrapper("gdb", getattr(gdb, "__doc__", ""))  # ty: ignore[invalid-assignment]
 
 
+GETC_FUNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+VOID_FUNC = ctypes.CFUNCTYPE(None)
+# A Python signal handler that sets the interrupt again, without running Python
+# code, which would handle it again at once. (It ignores the arguments.)
+SET_INTERRUPT = ctypes.PYFUNCTYPE(None, ctypes.c_int, ctypes.py_object)(
+    ("PyErr_SetInterrupt", ctypes.pythonapi)
+)
+# Readline's line buffer can only grow between lines, so make it big enough then
+LINE_BUFFER_SIZE = 1 << 16
+# The prompt for the lines of `commands`, `define`, `python`, etc.
+SECONDARY_PROMPT = re.compile(rb" *>")
+# Keys GDB binds after C-x for the TUI
+TUI_CTLX_KEYS = ("a", "A", "c-a", "1", "2", "o", "s")
+# The keys GDB uses to scroll the TUI window with the focus, and its matching commands
+TUI_SCROLL_KEYS = {
+    "up": "- 1",
+    "s-up": "- 1",
+    "down": "+ 1",
+    "s-down": "+ 1",
+    "pageup": "- 0",
+    "pagedown": "+ 0",
+    "left": "> 1",
+    "right": "< 1",
+}
+
+BRIDGE: ReadlineBridge | None = None
+
+
+class HistEntry(ctypes.Structure):
+    _fields_ = [("line", ctypes.c_char_p)]
+
+
+class MouseEvent(ctypes.Structure):
+    """
+    The MEVENT of ncurses (of its ABI 6)
+    """
+
+    _fields_ = [
+        ("id", ctypes.c_short),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("z", ctypes.c_int),
+        ("bstate", ctypes.c_uint32),
+    ]
+
+    @classmethod
+    def parse(cls, data: str) -> MouseEvent | None:
+        """
+        Parse an SGR or X10 mouse event as curses would, for the events GDB acts on: a click
+        (on the press) or a turn of the wheel.
+        """
+        m = re.fullmatch(r"\033\[<(\d+);(\d+);(\d+)([Mm])", data)
+        if m:
+            button, x, y, released = int(m[1]), int(m[2]), int(m[3]), m[4] == "m"
+        elif data.startswith("\033[M") and len(data) == 6:
+            button, x, y = (ord(c) - 32 for c in data[3:])
+            released = button & 3 == 3
+        else:
+            return None
+        # Ignore the shift, meta and control bits
+        button &= ~(4 | 8 | 16)
+        if released or button not in (0, 1, 2, 64, 65):
+            return None
+        # BUTTONn_CLICKED for the buttons, BUTTON4_PRESSED and BUTTON5_PRESSED for the wheel
+        bstate = 0o4 << button * 5 if button < 3 else 0o2 << (button - 61) * 5
+        return cls(0, x - 1, y - 1, 0, bstate)
+
+
+class LineAction(T.NamedTuple):
+    """
+    How to hand the line being edited back to readline.
+    """
+
+    text: str
+    cursor: int
+    keys: bytes = b""  # keys for readline to handle, as if they were typed
+    command: str = ""  # a GDB command to run first, e.g. to scroll a TUI window
+    signum: int = 0  # a signal to raise, as the terminal would for ^C
+    refresh: bool = False  # whether to repaint the TUI
+    mouse: MouseEvent | None = None  # a mouse event for the TUI to handle
+
+    @classmethod
+    def of(cls, buffer: Buffer, **kwargs: T.Any) -> LineAction:
+        return cls(buffer.text, buffer.cursor_position, **kwargs)
+
+
+class ReadlineHistory(History):
+    """
+    GDB's command history, which readline keeps
+    """
+
+    def __init__(self, history_get: T.Any, base: ctypes.c_int, length: ctypes.c_int) -> None:
+        super().__init__()
+        self._history_get = history_get
+        self._base = base
+        self._length = length
+
+    def load_history_strings(self) -> T.Iterable[str]:
+        for i in reversed(range(self._length.value)):
+            entry = self._history_get(self._base.value + i)
+            if entry and entry.contents.line is not None:
+                yield entry.contents.line.decode("utf-8", "replace")
+
+    def store_string(self, string: str) -> None:
+        # GDB adds the lines to its history itself
+        pass
+
+
+def tui_windows() -> list[tuple[str, int | None, bool]] | None:
+    """
+    Return the name, width (if GDB tells it) and focus of each window of the TUI, None if
+    the TUI is not active.
+    """
+    try:
+        output = gdb.execute("info win", to_string=True)
+    except gdb.error:
+        return None
+    windows = []
+    for line in output.splitlines():
+        # "src 19 100 (has focus)", or "SRC (19 lines) <has focus>" before GDB 10
+        m = re.fullmatch(r"\s*(\S+)\s+\(?(\d+)( lines\))?(\s+\d+)?\s*([(<]has focus[)>])?\s*", line)
+        if m:
+            windows.append((m[1].lower(), int(m[4]) if m[4] else None, m[5] is not None))
+    return windows or None
+
+
+class ReadlineBridge:
+    """
+    Edit GDB's command lines with prompt_toolkit, from inside readline
+
+    When readline wants a key of a command line, its getc hook edits the line with
+    prompt_toolkit, puts it in readline's line buffer and returns the key that accepts it.
+    GDB then handles the line itself, as if it had been typed.
+    """
+
+    def __init__(self) -> None:
+        lib = ctypes.CDLL(None)
+        missing = [
+            name
+            for name in (
+                "rl_getc_function",
+                "rl_redisplay_function",
+                "rl_line_buffer",
+                "rl_line_buffer_len",
+                "rl_end",
+                "rl_point",
+                "rl_prompt",
+                "rl_pending_input",
+                "_rl_keymap",
+                "emacs_standard_keymap",
+                "vi_insertion_keymap",
+                "vi_movement_keymap",
+                "history_get",
+                "history_base",
+                "history_length",
+            )
+            if not hasattr(lib, name)
+        ]
+        if missing:
+            raise AttributeError(f"this GDB doesn't export {', '.join(missing)}")
+
+        def var(ctype: T.Any, name: str) -> T.Any:
+            return ctype.in_dll(lib, name)
+
+        self.getc_function = var(ctypes.c_void_p, "rl_getc_function")
+        self.redisplay_function = var(ctypes.c_void_p, "rl_redisplay_function")
+        self.line_buffer = var(ctypes.c_void_p, "rl_line_buffer")
+        self.line_buffer_len = var(ctypes.c_int, "rl_line_buffer_len")
+        self.end = var(ctypes.c_int, "rl_end")
+        self.point = var(ctypes.c_int, "rl_point")
+        self.prompt = var(ctypes.c_char_p, "rl_prompt")
+        self.pending_input = var(ctypes.c_int, "rl_pending_input")
+        self.keymap = var(ctypes.c_void_p, "_rl_keymap")
+        self.standard_keymaps = {
+            ctypes.addressof(var(ctypes.c_char, name))
+            for name in ("emacs_standard_keymap", "vi_insertion_keymap", "vi_movement_keymap")
+        }
+        history_get = lib.history_get
+        history_get.restype = ctypes.POINTER(HistEntry)
+        history_get.argtypes = (ctypes.c_int,)
+        self.history = ReadlineHistory(
+            history_get, var(ctypes.c_int, "history_base"), var(ctypes.c_int, "history_length")
+        )
+        self.realloc = lib.realloc
+        self.realloc.restype = ctypes.c_void_p
+        self.realloc.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+        self.sigaction = lib.sigaction
+        # The TUI reads the mouse events with curses
+        self.ungetmouse = getattr(lib, "ungetmouse", None)
+        if self.ungetmouse is None:
+            print_warning(
+                "GEP can't hand the mouse events to GDB's TUI mode (this GDB doesn't export "
+                "ungetmouse), so clicking and scrolling with the mouse won't work in it"
+            )
+
+        self.session: PromptSession | None = None
+        # The getc GDB uses, for the redisplay function of the TUI and of the CLI
+        self._native_getc: dict[int, T.Callable[[T.Any], int]] = {}
+        self._tui: dict[int, bool] = {}
+        self._windows: list[tuple[str, int | None, bool]] = []
+        # The width of the TUI's cmd window, None outside the TUI
+        self._cmd_width: int | None = None
+        # The column of the cursor, as prompt_toolkit moves it
+        self._column = 0
+        self._overdrawn = False
+        self._prompt_height = 1
+        self._busy = False
+        self._sigint_handler: T.Any = None
+        self._hook = GETC_FUNC(self._getc)
+        self._hook_address = ctypes.cast(self._hook, ctypes.c_void_p).value
+        self._add_bindings()
+
+    def tui_active(self) -> bool:
+        return self._tui.get(self.redisplay_function.value, False)
+
+    def before_prompt(self) -> None:
+        if self.session is None:
+            print_info("GEP is running now!")
+            UserParameter.gep_loaded = True
+            # Without cursor position requests, as their answers would come after
+            # the keys typed ahead, which are left to GDB
+            self.session = create_prompt_session(
+                self.history, enable_cpr=False, erase_when_done=True
+            )
+            app = self.session.app
+            reader = self.session.input.stdin_reader  # ty: ignore[unresolved-attribute]
+            read = reader.read
+            # Read the keys one at a time, and none once the line is done, to leave the
+            # keys typed after it to GDB, which may not even read them with readline
+            reader.read = lambda count=1024: "" if app.is_done else read(1)
+
+            def check_overdrawn(app: Application) -> None:
+                # Whether prompt_toolkit drew past the lines of the prompt, e.g. a
+                # completion menu, over the TUI behind the back of curses
+                screen = app.renderer.last_rendered_screen
+                if screen is not None:
+                    self._overdrawn |= screen.height > self._prompt_height
+
+            app.after_render += check_overdrawn
+            self._bound_output(self.session.output)
+
+        redisplay = self.redisplay_function.value
+        getc = self.getc_function.value
+        if getc != self._hook_address:
+            # GDB set its own, the TUI does so when it gets enabled
+            self._native_getc[redisplay] = GETC_FUNC(getc)
+            self.getc_function.value = self._hook_address
+        if redisplay not in self._tui:
+            self._tui[redisplay] = tui_windows() is not None
+        if self.line_buffer_len.value < LINE_BUFFER_SIZE:
+            buffer = self.realloc(self.line_buffer.value, LINE_BUFFER_SIZE)
+            if buffer:
+                self.line_buffer.value = buffer
+                self.line_buffer_len.value = LINE_BUFFER_SIZE
+
+    def _bound_output(self, output: Output) -> None:
+        """
+        In the TUI, keep what prompt_toolkit draws and erases inside the cmd window, as
+        other windows may be beside or below it.
+        """
+        assert self.session is not None
+        app = self.session.app
+        get_size, write = output.get_size, output.write
+        cursor_forward, cursor_backward = output.cursor_forward, output.cursor_backward
+        erase_end_of_line, erase_down = output.erase_end_of_line, output.erase_down
+
+        def bounded_get_size() -> Size:
+            size = get_size()
+            if self._cmd_width is None:
+                return size
+            return Size(rows=size.rows, columns=min(size.columns, self._cmd_width))
+
+        # Follow the column of the cursor, to know how much of the line to erase
+        def tracked_write(data: str) -> None:
+            write(data)
+            _, cr, after = data.rpartition("\r")
+            self._column = (0 if cr else self._column) + get_cwidth(after.replace("\n", ""))
+
+        def tracked_cursor_forward(amount: int) -> None:
+            cursor_forward(amount)
+            self._column += amount
+
+        def tracked_cursor_backward(amount: int) -> None:
+            cursor_backward(amount)
+            self._column -= amount
+
+        def bounded_erase_end_of_line() -> None:
+            if self._cmd_width is None:
+                erase_end_of_line()
+            elif self._column < self._cmd_width:
+                output.write_raw(f"\033[{self._cmd_width - self._column}X")
+
+        def bounded_erase_down() -> None:
+            if self._cmd_width is None:
+                erase_down()
+                return
+            # Only the lines prompt_toolkit drew on
+            screen = app.renderer.last_rendered_screen
+            output.write_raw("\0337")
+            bounded_erase_end_of_line()
+            for _ in range(1, screen.height if screen is not None else 1):
+                output.write_raw(f"\033[B\r\033[{self._cmd_width}X")
+            output.write_raw("\0338")
+
+        for name, method in (
+            ("get_size", bounded_get_size),
+            ("write", tracked_write),
+            ("cursor_forward", tracked_cursor_forward),
+            ("cursor_backward", tracked_cursor_backward),
+            ("erase_end_of_line", bounded_erase_end_of_line),
+            ("erase_down", bounded_erase_down),
+        ):
+            setattr(output, name, method)
+
+    def _getc(self, stream: int | None) -> int:
+        native = self._native_getc[self.redisplay_function.value]
+        if self._sigint_handler is not None:
+            # GDB has seen the ^C we raised
+            self._set_python_sigint_handler(self._sigint_handler)
+            self._sigint_handler = None
+        if self._busy or not self._wants_line():
+            return native(stream)
+        self._busy = True
+        try:
+            action = self._edit_line()
+            key = self._apply(action)
+            if action.mouse is not None and self.ungetmouse is not None:
+                # Give it to curses, for the TUI to read and handle it as usual
+                self.ungetmouse(ctypes.byref(action.mouse))
+                return native(stream)
+            return key
+        except Exception:
+            traceback.print_exc()
+            return native(stream)
+        finally:
+            self._busy = False
+
+    def _wants_line(self) -> bool:
+        if self.session is None or self.keymap.value not in self.standard_keymaps:
+            # Not even a prompt yet, or a mode such as the TUI's SingleKey mode
+            return False
+        prompt = self.prompt.value or b""
+        return (
+            prompt == T.cast(str, gdb.parameter("prompt")).encode()
+            or SECONDARY_PROMPT.fullmatch(prompt) is not None
+        )
+
+    def _edit_line(self) -> LineAction:
+        assert self.session is not None
+        raw_prompt = (self.prompt.value or b"").decode("utf-8", "replace")
+        prompt = raw_prompt.replace("\001", "").replace("\002", "")
+        text = ctypes.string_at(self.line_buffer.value, self.end.value).decode("utf-8", "replace")
+        cursor = len(
+            ctypes.string_at(self.line_buffer.value, self.point.value).decode("utf-8", "replace")
+        )
+        tui = self.tui_active()
+        if tui and not SECONDARY_PROMPT.fullmatch(raw_prompt.encode()):
+            # gdb.execute would reset how deep GDB is in the command list being typed
+            # at a secondary prompt, keep what we got at the top level for those
+            self._windows = tui_windows() or []
+        size = os.get_terminal_size()
+        self._cmd_width = None
+        if tui:
+            self._cmd_width = next(
+                (width for name, width, _ in self._windows if name == "cmd" and width),
+                size.columns,
+            )
+
+        # Go back to where readline started to draw the prompt, to draw it again from there
+        out = T.cast(T.TextIO, sys.__stdout__)
+        columns = self._cmd_width or size.columns
+        width = fragment_list_width(to_formatted_text(ANSI(prompt.rsplit("\n", 1)[-1])))
+        rows = prompt.count("\n") + (width + get_cwidth(text[:cursor])) // columns
+        out.write("\r" + (f"\033[{rows}A" if rows else ""))
+        out.flush()
+        self._column = 0
+
+        app = self.session.app
+        if tui:
+            # Let GDB resize the TUI
+            app._on_resize = lambda: app.exit(result=LineAction.of(app.current_buffer))  # ty: ignore[invalid-assignment]
+        else:
+            app.__dict__.pop("_on_resize", None)
+        self.history._loaded = False
+        # prompt_toolkit (with asyncio) changes the handlers of these, keep GDB's
+        handlers = {
+            signum: ctypes.create_string_buffer(256)
+            for signum in (signal.SIGINT, signal.SIGWINCH, signal.SIGTERM, signal.SIGHUP)
+        }
+        for signum, action in handlers.items():
+            self.sigaction(signum, None, action)
+
+        def pre_run() -> None:
+            app.current_buffer.cursor_position = cursor
+            # GDB only acts on these once back in its event loop, so hand the line back
+            loop = asyncio.get_running_loop()
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                signal.signal(signum, lambda signum, _: hand_back_signal(loop, signum))
+
+        def hand_back_signal(loop: asyncio.AbstractEventLoop, signum: int) -> None:
+            # This runs even while fzf blocks the event loop, end it first
+            if FZF_PROCESS is not None:
+                FZF_PROCESS.terminate()
+
+            def exit_app() -> None:
+                if not app.is_done:
+                    app.exit(result=LineAction.of(app.current_buffer, signum=signum))
+
+            loop.call_soon_threadsafe(exit_app)
+
+        # A line longer than the cmd window would also be drawn past it when restored below
+        self._overdrawn = width + get_cwidth(text) >= columns
+        self._prompt_height = prompt.count("\n") + 1
+        try:
+            result = self.session.prompt(
+                ANSI(prompt),
+                default=text,
+                pre_run=pre_run,
+                handle_sigint=False,
+            )
+        except EOFError:
+            # ^D on an empty line, which readline handles as end of input
+            result = LineAction("", 0, keys=b"\x04")
+        except KeyboardInterrupt:
+            result = LineAction.of(app.current_buffer, signum=signal.SIGINT)
+        finally:
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                signal.signal(signum, signal.SIG_DFL)
+            for signum, action in handlers.items():
+                self.sigaction(signum, action, None)
+        if os.get_terminal_size() != size:
+            # Let GDB know about it, as it missed the signal
+            os.kill(os.getpid(), signal.SIGWINCH)
+
+        # prompt_toolkit erased what it drew, draw what readline thinks is there
+        # (with \r, as the TUI turns off the terminal's own)
+        drawn = prompt + text[:cursor] + "\0337" + text[cursor:] + "\0338"
+        out.write(drawn.replace("\n", "\r\n"))
+        out.flush()
+        if isinstance(result, str):
+            result = LineAction(result, len(result), keys=b"\n")
+        if tui and self._overdrawn:
+            result = result._replace(refresh=True)
+        return result
+
+    def _apply(self, action: LineAction) -> int:
+        data = action.text.encode()
+        if len(data) >= self.line_buffer_len.value:
+            print_warning("The line is too long for readline, cut it")
+            data = data[: self.line_buffer_len.value - 1]
+        ctypes.memmove(self.line_buffer.value, data + b"\0", len(data) + 1)
+        self.end.value = len(data)
+        self.point.value = min(len(action.text[: action.cursor].encode()), len(data))
+        # Show the line, as readline does after each key
+        VOID_FUNC(self.redisplay_function.value)()
+        for command in (action.command, "refresh" if action.refresh else ""):
+            if not command:
+                continue
+            try:
+                if hasattr(gdb, "execute_mi"):
+                    # Unlike gdb.execute, this doesn't reset how deep GDB is in a command list
+                    gdb.execute_mi("-interpreter-exec", "console", command)
+                else:
+                    gdb.execute(command, to_string=True)
+            except gdb.error:
+                pass
+        if action.signum in (signal.SIGINT, signal.SIGTERM):
+            # While Python runs, GDB passes these on to Python, which would raise
+            # KeyboardInterrupt here at once. Keep it pending for GDB to see
+            # once we return, as if it came while GDB waited for a key.
+            self._sigint_handler = self._set_python_sigint_handler(SET_INTERRUPT)
+        if action.signum:
+            os.kill(os.getpid(), action.signum)
+        if len(action.keys) > 1:
+            self.pending_input.value = action.keys[1]
+        return action.keys[0] if action.keys else 0
+
+    def _set_python_sigint_handler(self, handler: T.Any) -> T.Any:
+        # Keep GDB's handler for the signal itself
+        action = ctypes.create_string_buffer(256)
+        self.sigaction(signal.SIGINT, None, action)
+        old = signal.signal(signal.SIGINT, handler)
+        self.sigaction(signal.SIGINT, action, None)
+        return old
+
+    def _add_bindings(self) -> None:
+        def hand_back(**kwargs: T.Any) -> T.Callable[[KeyPressEvent], None]:
+            def handler(event: KeyPressEvent) -> None:
+                event.app.exit(result=LineAction.of(event.app.current_buffer, **kwargs))
+
+            return handler
+
+        # prompt_toolkit reads these keys raw, raise the signal the terminal would
+        BINDINGS.add("c-c")(hand_back(signum=signal.SIGINT))
+        BINDINGS.add("c-\\")(hand_back(signum=signal.SIGQUIT))
+        BINDINGS.add("c-z")(hand_back(signum=signal.SIGTSTP))
+        for key in TUI_CTLX_KEYS:
+            second = chr(ord(key[-1].upper()) - 64) if key.startswith("c-") else key
+            BINDINGS.add("c-x", key)(hand_back(keys=b"\x18" + second.encode()))
+
+        tui = Condition(self.tui_active)
+        BINDINGS.add("c-l", filter=tui)(hand_back(keys=b"\x0c", refresh=True))
+        focus_scrolls = Condition(
+            lambda: any(focus and name != "cmd" for name, _, focus in self._windows)
+        )
+        for key, command in TUI_SCROLL_KEYS.items():
+            BINDINGS.add(key, filter=tui & focus_scrolls)(hand_back(command=command))
+
+        @BINDINGS.add(Keys.Vt100MouseEvent, filter=tui)
+        def _(event: KeyPressEvent) -> None:
+            # For the window under the pointer, e.g. to scroll it
+            mouse = MouseEvent.parse(event.data)
+            if mouse is not None:
+                event.app.exit(result=LineAction.of(event.app.current_buffer, mouse=mouse))
+
+
 def main() -> None:
     # Force utf-8 encoding for stdin/stdout/stderr if possible
     if hasattr(sys.__stdin__, "reconfigure"):
@@ -1183,8 +1747,19 @@ def main() -> None:
     gep_path = os.path.dirname(os.path.realpath(__file__))
     gdb.execute(f"source {os.path.join(gep_path, 'gdbinit-gep')}")
 
-    # Hijack the gdb module to use our own prompt
-    hijack_gdb()
+    global BRIDGE
+    try:
+        BRIDGE = ReadlineBridge()
+    except (AttributeError, ValueError, OSError) as e:
+        # GEP can't hook into GDB's readline: hijack the gdb module to use our own prompt
+        print_warning(
+            f"GEP can't hook into GDB's readline ({e}), so it falls back to reading the commands "
+            "itself, which breaks GDB's TUI mode among other limitations (see GEP's README)"
+        )
+        signal.signal(signal.SIGTERM, handle_sigterm)
+        hijack_gdb()
+    else:
+        gdb.events.before_prompt.connect(BRIDGE.before_prompt)  # ty: ignore[invalid-argument-type]
 
 
 if __name__ == "__main__":
